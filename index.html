@@ -34,7 +34,7 @@ html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--text);font:16px/1.6 system-ui,-apple-system,"Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",sans-serif;overflow-wrap:anywhere;word-break:keep-all;overflow-x:hidden;-webkit-tap-highlight-color:transparent}
 [hidden]{display:none !important}
 h1,h2,p{margin:0}
-button,input,textarea{font:inherit;color:inherit}
+button,input,textarea,select{font:inherit;color:inherit}
 :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 a{color:var(--accent)}
 
@@ -75,6 +75,7 @@ main{max-width:760px;margin:0 auto;padding:16px 16px calc(40px + env(safe-area-i
 .preview{color:var(--muted);font-size:.92rem;margin-top:4px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;white-space:pre-line}
 .meta{color:var(--muted);font-size:.84rem;display:flex;flex-wrap:wrap;gap:2px 10px;align-items:center}
 .badge{display:inline-flex;align-items:center;padding:1px 10px;border-radius:999px;background:var(--surface2);color:var(--muted);font-size:.8rem;font-weight:700}
+.acct{color:var(--accent,var(--muted));font-weight:700}
 .badge.pending{background:var(--accent-soft);color:var(--text)}
 .badge.queued,.badge.publishing{background:var(--warn-soft);color:var(--text)}
 .badge.published{background:var(--ok-soft);color:var(--ok)}
@@ -88,7 +89,7 @@ main{max-width:760px;margin:0 auto;padding:16px 16px calc(40px + env(safe-area-i
 .count.long{color:var(--warn-ink);font-weight:700}
 .preview-reply{white-space:pre-line;word-break:break-all;background:var(--surface2);border-radius:10px;padding:8px 12px;margin-top:8px}
 label.lbl{display:block;font-weight:600;margin-bottom:6px}
-input[type=text],input[type=password],input[type=url],textarea{width:100%;max-width:100%;border:1px solid var(--line);border-radius:12px;background:var(--bg);padding:12px 14px;font-size:1rem;min-height:48px}
+input[type=text],input[type=password],input[type=url],textarea,select{width:100%;max-width:100%;border:1px solid var(--line);border-radius:12px;background:var(--bg);padding:12px 14px;font-size:1rem;min-height:48px}
 textarea{min-height:150px;resize:vertical;line-height:1.65}
 textarea:disabled,input:disabled{opacity:.7}
 .choice{display:flex;gap:8px;flex-wrap:wrap}
@@ -209,7 +210,7 @@ function visibleLen(s){
 }
 
 const S = { cfg:null, tab:'review', drafts:new Map(), edits:new Map(), open:null, token:null, loading:false, busy:new Set(), notes:new Map(), pollCount:0, pollTimer:null,
-  reqs:new Map(), watchUntil:0, shared:'' };
+  reqs:new Map(), watchUntil:0, shared:'', accounts:[], blogAccount:{} };
 const WATCH_MS = 5 * 60000, STALE_MS = 3 * 60000;
 
 function validCfg(c){ return c && c.owner && c.repo && c.token; }
@@ -253,7 +254,21 @@ function normalize(o, name, sha){
     parts:Array.isArray(o.parts) ? o.parts.map(s) : [], link_text:s(o.link_text), link_placement:o.link_placement === 'body' ? 'body' : 'reply',
     published_ids:Array.isArray(o.published_ids) ? o.published_ids : [], permalink:s(o.permalink), error:s(o.error), updated_at:s(o.updated_at),
     main_keyword:s(o.main_keyword), related_keywords:Array.isArray(o.related_keywords) ? o.related_keywords.map(s).filter(Boolean) : [],
+    account:s(o.account), blog:s(o.blog),
   };
+}
+// 초안을 올릴 스레드 계정: 초안에 적힌 계정 → 블로그 설정 → 기본(첫 번째) 계정
+function accountOf(d){ return d.account || S.blogAccount[d.blog] || S.accounts[0] || ''; }
+async function loadConfig(){
+  const read = async p => {
+    const res = await gh(repoPath() + '/contents/config/' + p, { raw:true });
+    if(!res.ok) return [];
+    try{ const v = JSON.parse(await res.text()); return Array.isArray(v) ? v : []; }catch(e){ return []; }
+  };
+  const [accounts, blogs] = await Promise.all([read('accounts.json'), read('blogs.json')]);
+  S.accounts = accounts.map(a => a && typeof a.id === 'string' ? a.id : '').filter(Boolean);
+  S.blogAccount = {};
+  blogs.forEach(b => { if(b && typeof b.id === 'string' && typeof b.account === 'string') S.blogAccount[b.id] = b.account; });
 }
 async function loadFile(f){
   const res = await gh(repoPath() + '/contents/drafts/' + encodeURIComponent(f.name), { raw:true });
@@ -304,7 +319,7 @@ async function loadAll(quiet){
   S.loading = true;
   $('#refreshBtn').classList.add('spin');
   try{
-    await Promise.all([loadDrafts(), loadToken(), loadRequests()]);
+    await Promise.all([loadDrafts(), loadToken(), loadRequests(), loadConfig()]);
     if(!quiet) setMsg('#boardMsg', '');
   }catch(e){ setMsg('#boardMsg', e.message, 'err'); }
   S.loading = false;
@@ -323,7 +338,7 @@ function schedulePoll(){
 }
 function editOf(d){
   let e = S.edits.get(d.id);
-  if(!e){ e = { parts:d.parts.slice(), link_text:d.link_text, link_placement:d.link_placement, dirty:false }; S.edits.set(d.id, e); }
+  if(!e){ e = { parts:d.parts.slice(), link_text:d.link_text, link_placement:d.link_placement, account:accountOf(d), dirty:false }; S.edits.set(d.id, e); }
   return e;
 }
 function isEditable(d){ return !LOCKED.has(d.status) && d.published_ids.length === 0; }
@@ -344,7 +359,9 @@ async function putDraft(d, changes){
 function editedFields(d){
   if(!isEditable(d)) return {};
   const e = editOf(d);
-  return { parts:e.parts.map(p => p.trim()), link_text:e.link_text.trim(), link_placement:e.link_placement };
+  const out = { parts:e.parts.map(p => p.trim()), link_text:e.link_text.trim(), link_placement:e.link_placement };
+  if(e.account) out.account = e.account;
+  return out;
 }
 function problems(d){
   if(!isEditable(d)) return [];
@@ -484,13 +501,22 @@ function render(){
   const items = S.tab === 'review' ? review : done;
   $('#list').innerHTML = items.length ? items.map(cardHTML).join('') : '<div class="card empty">' + (S.tab === 'review' ? '검토할 초안이 없어요. 위에 글 주소를 넣거나, 하루 세 번 자동으로 새 글을 확인해요.' : '완료된 초안이 없어요.') + '</div>';
 }
+// 토큰 상태: 계정별 {accounts:{id:{expires_at,error}}} 또는 계정 구분 전 형식 {expires_at,error}
+function tokenProblem(t, who){
+  if(t.error) return { text:who + '스레드 토큰 문제: ' + t.error, kind:'err' };
+  const days = Math.ceil((new Date(t.expires_at) - Date.now()) / 86400000);
+  if(isNaN(days) || days > 14) return null;
+  return days > 0 ? { text:who + '스레드 토큰이 ' + days + '일 뒤 만료돼요. 자동 갱신을 확인해 주세요.', kind:'warn' }
+                  : { text:who + '스레드 토큰이 만료됐어요. 새로 발급해 등록해 주세요.', kind:'err' };
+}
 function renderToken(){
   const t = S.token;
-  if(!t){ setMsg('#tokenNotice', ''); return; }
-  if(t.error){ setMsg('#tokenNotice', '스레드 토큰 문제: ' + t.error, 'err'); return; }
-  const days = Math.ceil((new Date(t.expires_at) - Date.now()) / 86400000);
-  if(isNaN(days) || days > 14){ setMsg('#tokenNotice', ''); return; }
-  setMsg('#tokenNotice', days > 0 ? '스레드 토큰이 ' + days + '일 뒤 만료돼요. 자동 갱신을 확인해 주세요.' : '스레드 토큰이 만료됐어요. 새로 발급해 등록해 주세요.', days > 0 ? 'warn' : 'err');
+  if(!t || typeof t !== 'object'){ setMsg('#tokenNotice', ''); return; }
+  const list = t.accounts && typeof t.accounts === 'object'
+    ? Object.keys(t.accounts).map(id => tokenProblem(t.accounts[id] || {}, id ? '@' + id + ' ' : '')).filter(Boolean)
+    : [tokenProblem(t, '')].filter(Boolean);
+  if(!list.length){ setMsg('#tokenNotice', ''); return; }
+  setMsg('#tokenNotice', list.map(p => p.text).join(' / '), list.some(p => p.kind === 'err') ? 'err' : 'warn');
 }
 function cardHTML(d){
   const open = S.open === d.id;
@@ -498,7 +524,7 @@ function cardHTML(d){
   const url = safeUrl(d.post_url);
   return '<article class="card stack" data-id="' + esc(d.id) + '">'
     + '<button type="button" class="draft-head" data-act="toggle" aria-expanded="' + open + '">'
-    +   '<span class="meta"><span class="badge ' + esc(d.status) + '">' + esc(LABEL[d.status]) + '</span><span>' + esc(d.blog_name) + '</span><span>' + esc(fmtDate(d.published_at)) + '</span></span>'
+    +   '<span class="meta"><span class="badge ' + esc(d.status) + '">' + esc(LABEL[d.status]) + '</span><span>' + esc(d.blog_name) + '</span>' + (accountOf(d) ? '<span class="acct" data-account>@' + esc((S.edits.get(d.id) || {}).account || accountOf(d)) + '</span>' : '') + '<span>' + esc(fmtDate(d.published_at)) + '</span></span>'
     +   '<div class="draft-title">' + esc(d.post_title) + '</div>'
     +   (open ? '' : '<div class="preview">' + esc(first) + '</div>')
     + '</button>'
@@ -541,6 +567,9 @@ function editorHTML(d){
   const kw = d.main_keyword ? '<p class="sub" data-keywords>메인키워드 <b>' + esc(d.main_keyword) + '</b>' + (d.related_keywords.length ? ' · 연관키워드 ' + esc(d.related_keywords.join(', ')) : '') + '</p>' : '';
   return '<div class="stack">' + kw
     + (d.published_ids.length && d.status !== 'published' ? '<p class="msg warn">이미 ' + d.published_ids.length + '개가 스레드에 올라갔어요. 이어서 게시하면 남은 글만 올리고, 올라간 내용 보호를 위해 수정은 잠겨요.</p>' : '')
+    + (S.accounts.length > 1 ? '<div class="part"><label class="lbl" for="acct-' + esc(d.id) + '">게시할 스레드 계정</label><select id="acct-' + esc(d.id) + '" data-field="account"' + off + '>'
+        + [...new Set(S.accounts.concat(e.account ? [e.account] : []))].map(a => '<option value="' + esc(a) + '"' + (a === e.account ? ' selected' : '') + '>@' + esc(a) + '</option>').join('')
+        + '</select></div>' : '')
     + parts
     + (can && e.parts.length < MAX_PARTS ? '<button type="button" class="btn small wide ghost" data-act="add-part">글 추가</button>' : '')
     + '<div class="part"><div class="lbl">블로그 링크 위치</div><div class="choice">' + radio('reply','첫 댓글에') + radio('body','본문 끝에') + '</div></div>'
@@ -665,6 +694,10 @@ document.addEventListener('input', ev => {
   } else if(field === 'placement'){
     e.link_placement = el.value;
     card.querySelector('[data-link-wrap]').hidden = el.value !== 'reply';
+  } else if(field === 'account'){
+    e.account = el.value;
+    const badge = card.querySelector('[data-account]');
+    if(badge) badge.textContent = '@' + el.value;
   }
   const pv = card.querySelector('[data-link-preview]');
   if(pv) pv.textContent = linkPreview(d, e);
