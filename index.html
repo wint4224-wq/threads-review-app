@@ -179,7 +179,10 @@ const $ = (s) => document.querySelector(s);
 const API = 'https://api.github.com';
 const KEY = 'threads-review.cfg';
 // MAX는 스레드 게시물 한도, POST/LINK는 초안 목표 길이(넘으면 경고만 하고 게시는 막지 않음)
-const MAX = 500, POST = 250, LINK = 60, MAX_PARTS = 5, POLL_MS = 15000, POLL_LIMIT = 24;
+const MAX = 500, POST = 250, LINK = 60, MAX_PARTS = 5, POLL_MS = 15000, POLL_LIMIT = 24, SLOW_POLL_MS = 60000, SLOW_POLL_LIMIT = 64;
+// 본문 게시 뒤 링크 댓글을 달 때까지 기다리는 시간(분). 상한은 publish.py의 MAX_REPLY_DELAY_MINUTES와 같다
+const DELAYS = [1, 3, 5, 10, 20, 30];
+const PLACEMENTS = new Set(['reply', 'none', 'body']);
 const LABEL = { pending:'검토 대기', queued:'게시 대기', publishing:'게시 중', published:'게시 완료', failed:'게시 실패', dismissed:'버림' };
 const REVIEW = new Set(['pending','queued','publishing','failed']);
 const LOCKED = new Set(['queued','publishing','published','dismissed']);
@@ -251,7 +254,8 @@ function normalize(o, name, sha){
   return {
     raw:o, name, sha, id:s(o.id) || name.replace(/\.json$/,''), blog_name:s(o.blog_name) || s(o.blog), post_title:s(o.post_title),
     post_url:s(o.post_url), published_at:s(o.published_at), body_source:s(o.body_source), status: LABEL[o.status] ? o.status : 'pending',
-    parts:Array.isArray(o.parts) ? o.parts.map(s) : [], link_text:s(o.link_text), link_placement:o.link_placement === 'body' ? 'body' : 'reply',
+    parts:Array.isArray(o.parts) ? o.parts.map(s) : [], link_text:s(o.link_text), link_placement:PLACEMENTS.has(o.link_placement) ? o.link_placement : 'reply',
+    reply_delay_minutes:DELAYS.includes(o.reply_delay_minutes) ? o.reply_delay_minutes : 1,
     published_ids:Array.isArray(o.published_ids) ? o.published_ids : [], permalink:s(o.permalink), error:s(o.error), updated_at:s(o.updated_at),
     main_keyword:s(o.main_keyword), related_keywords:Array.isArray(o.related_keywords) ? o.related_keywords.map(s).filter(Boolean) : [],
     account:s(o.account), blog:s(o.blog),
@@ -332,13 +336,14 @@ function schedulePoll(){
   const active = [...S.drafts.values()].some(d => d.status === 'queued' || d.status === 'publishing')
     || [...S.reqs.values()].some(r => r.status === 'pending') || Date.now() < S.watchUntil;
   if(!active){ S.pollCount = 0; return; }
-  if(S.pollCount >= POLL_LIMIT) return;
+  // 댓글을 늦게 다는 초안이 있을 수 있어, 처음 6분은 자주 보고 그 뒤로는 1분마다 확인한다
+  if(S.pollCount >= SLOW_POLL_LIMIT) return;
   S.pollCount++;
-  S.pollTimer = setTimeout(() => loadAll(true), POLL_MS);
+  S.pollTimer = setTimeout(() => loadAll(true), S.pollCount > POLL_LIMIT ? SLOW_POLL_MS : POLL_MS);
 }
 function editOf(d){
   let e = S.edits.get(d.id);
-  if(!e){ e = { parts:d.parts.slice(), link_text:d.link_text, link_placement:d.link_placement, account:accountOf(d), dirty:false }; S.edits.set(d.id, e); }
+  if(!e){ e = { parts:d.parts.slice(), link_text:d.link_text, link_placement:d.link_placement, reply_delay_minutes:d.reply_delay_minutes, account:accountOf(d), dirty:false }; S.edits.set(d.id, e); }
   return e;
 }
 function isEditable(d){ return !LOCKED.has(d.status) && d.published_ids.length === 0; }
@@ -359,7 +364,7 @@ async function putDraft(d, changes){
 function editedFields(d){
   if(!isEditable(d)) return {};
   const e = editOf(d);
-  const out = { parts:e.parts.map(p => p.trim()), link_text:e.link_text.trim(), link_placement:e.link_placement };
+  const out = { parts:e.parts.map(p => p.trim()), link_text:e.link_text.trim(), link_placement:e.link_placement, reply_delay_minutes:e.reply_delay_minutes };
   if(e.account) out.account = e.account;
   return out;
 }
@@ -380,6 +385,7 @@ function problems(d){
 }
 function linkPreview(d, e){
   const url = '→ ' + d.post_url;
+  if(e.link_placement === 'none') return '본문만 올라가요. 댓글과 블로그 주소는 달리지 않아요.';
   return e.link_placement === 'reply' ? '첫 댓글로 올라갈 모양\n' + (e.link_text.trim() || '(문구 없음)') + '\n' + url : '첫 게시물 마지막 줄에 붙는 모양\n' + url;
 }
 async function dispatch(mode){
@@ -556,9 +562,10 @@ function editorHTML(d){
       + '<button type="button" class="btn primary grow" data-act="publish"' + (busy ? ' disabled' : '') + '>' + (resume ? '이어서 게시' : (d.status === 'failed' ? '다시 게시' : '스레드에 게시')) + '</button>'
       + '</div>' + (resume ? '' : '<button type="button" class="btn ghost wide" data-act="dismiss"' + (busy ? ' disabled' : '') + '>이 초안 버리기</button>');
   } else if(d.status === 'queued'){
-    actions = '<p class="msg info">게시를 요청했어요. 보통 1분 안팎 걸리고, 끝나면 자동으로 바뀝니다.</p><button type="button" class="btn wide" data-act="redispatch"' + (busy ? ' disabled' : '') + '>게시 실행 다시 요청</button>';
+    actions = '<p class="msg info">게시를 요청했어요. 본문은 보통 1분 안팎이면 올라가요.</p><button type="button" class="btn wide" data-act="redispatch"' + (busy ? ' disabled' : '') + '>게시 실행 다시 요청</button>';
   } else if(d.status === 'publishing'){
-    actions = '<p class="msg info">지금 스레드에 올리는 중이에요.</p>';
+    actions = '<p class="msg info">' + (d.published_ids.length && d.link_placement === 'reply'
+      ? '본문은 올라갔어요. 링크 댓글은 본문 게시 ' + d.reply_delay_minutes + '분 뒤에 달려요.' : '지금 스레드에 올리는 중이에요.') + '</p>';
   } else if(d.status === 'published'){
     actions = safeUrl(d.permalink) ? '<a class="btn wide" href="' + esc(safeUrl(d.permalink)) + '" target="_blank" rel="noopener noreferrer">스레드에서 보기</a>' : '';
   } else if(d.status === 'dismissed'){
@@ -566,14 +573,16 @@ function editorHTML(d){
   }
   const kw = d.main_keyword ? '<p class="sub" data-keywords>메인키워드 <b>' + esc(d.main_keyword) + '</b>' + (d.related_keywords.length ? ' · 연관키워드 ' + esc(d.related_keywords.join(', ')) : '') + '</p>' : '';
   return '<div class="stack">' + kw
-    + (d.published_ids.length && d.status !== 'published' ? '<p class="msg warn">이미 ' + d.published_ids.length + '개가 스레드에 올라갔어요. 이어서 게시하면 남은 글만 올리고, 올라간 내용 보호를 위해 수정은 잠겨요.</p>' : '')
+    + (d.published_ids.length && d.status === 'failed' ? '<p class="msg warn">이미 ' + d.published_ids.length + '개가 스레드에 올라갔어요. 이어서 게시하면 남은 글만 올리고, 올라간 내용 보호를 위해 수정은 잠겨요.</p>' : '')
     + (S.accounts.length > 1 ? '<div class="part"><label class="lbl" for="acct-' + esc(d.id) + '">게시할 스레드 계정</label><select id="acct-' + esc(d.id) + '" data-field="account"' + off + '>'
         + [...new Set(S.accounts.concat(e.account ? [e.account] : []))].map(a => '<option value="' + esc(a) + '"' + (a === e.account ? ' selected' : '') + '>@' + esc(a) + '</option>').join('')
         + '</select></div>' : '')
     + parts
     + (can && e.parts.length < MAX_PARTS ? '<button type="button" class="btn small wide ghost" data-act="add-part">글 추가</button>' : '')
-    + '<div class="part"><div class="lbl">블로그 링크 위치</div><div class="choice">' + radio('reply','첫 댓글에') + radio('body','본문 끝에') + '</div></div>'
-    + '<div data-link-wrap' + (e.link_placement === 'reply' ? '' : ' hidden') + '><div class="part-top"><label class="part-label" for="lt-' + esc(d.id) + '">댓글에 달 문구</label>' + countHTML(e.link_text, LINK) + '</div><input type="text" id="lt-' + esc(d.id) + '" data-field="link" value="' + esc(e.link_text) + '"' + off + '></div>'
+    + '<div class="part"><div class="lbl">댓글과 블로그 링크</div><div class="choice">' + radio('reply','댓글 달기') + radio('none','본문만 올리기') + radio('body','본문 끝에 링크') + '</div></div>'
+    + '<div data-link-wrap' + (e.link_placement === 'reply' ? '' : ' hidden') + '><div class="part-top"><label class="part-label" for="lt-' + esc(d.id) + '">댓글에 달 문구</label>' + countHTML(e.link_text, LINK) + '</div><input type="text" id="lt-' + esc(d.id) + '" data-field="link" value="' + esc(e.link_text) + '"' + off + '>'
+      + '<label class="lbl" style="display:block;margin-top:12px" for="dl-' + esc(d.id) + '">댓글 다는 시간</label><select id="dl-' + esc(d.id) + '" data-field="delay"' + off + '>'
+      + DELAYS.map(m => '<option value="' + m + '"' + (m === e.reply_delay_minutes ? ' selected' : '') + '>본문 게시 ' + m + '분 뒤</option>').join('') + '</select></div>'
     + '<p class="sub preview-reply" data-link-preview>' + esc(linkPreview(d, e)) + '</p>'
     + (note ? '<p class="msg ' + esc(note.kind) + '" role="status">' + esc(note.text) + '</p>' : '')
     + actions + '</div>';
@@ -609,10 +618,17 @@ async function save(d){
     note(d.id, '저장했어요.', 'ok');
   });
 }
+function publishSummary(d){
+  const e = editOf(d), who = e.account ? '@' + e.account + ' 계정에 ' : '';
+  if(d.published_ids.length) return who + '아직 올라가지 않은 글만 이어서 올려요.';
+  if(e.link_placement === 'none') return who + '본문만 올려요. 댓글은 달지 않아요.';
+  if(e.link_placement === 'body') return who + '본문 끝에 블로그 링크를 붙여 올려요. 댓글은 달지 않아요.';
+  return who + '본문을 올리고 ' + e.reply_delay_minutes + '분 뒤에 링크 댓글을 달아요.';
+}
 async function publish(d){
   const bad = problems(d);
   if(bad.length){ note(d.id, bad[0], 'err'); render(); return; }
-  if(!window.confirm('이 글을 스레드에 실제로 게시할까요?')) return;
+  if(!window.confirm(publishSummary(d) + '\n\n스레드에 실제로 게시할까요?')) return;
   await withBusy(d.id, async () => {
     await putDraft(d, Object.assign(editedFields(d), { status:'queued', error:'' }));
     S.edits.delete(d.id);
@@ -694,6 +710,8 @@ document.addEventListener('input', ev => {
   } else if(field === 'placement'){
     e.link_placement = el.value;
     card.querySelector('[data-link-wrap]').hidden = el.value !== 'reply';
+  } else if(field === 'delay'){
+    e.reply_delay_minutes = Number(el.value);
   } else if(field === 'account'){
     e.account = el.value;
     const badge = card.querySelector('[data-account]');
